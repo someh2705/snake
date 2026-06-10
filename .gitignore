@@ -1,0 +1,4 @@
+/target
+
+# Runtime-generated leaderboard save file
+/leaderboard.ron

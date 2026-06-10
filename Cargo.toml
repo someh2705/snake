@@ -1,0 +1,25 @@
+[package]
+name = "bsn"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bevy = "0.19.0-rc.2"
+# Leaderboard persistence. `ron` is pinned to the same major version Bevy
+# already depends on, so this adds zero new transitive dependencies.
+serde = { version = "1", features = ["derive"] }
+ron = "0.12"
+
+# Bevy query types are long by nature; the Bevy project itself allows this
+# lint, and so does virtually every Bevy codebase.
+[lints.clippy]
+type_complexity = "allow"
+
+# Bevy dev-build ergonomics: compile our own crate fast (opt-level 1 is enough
+# for a grid game), but optimize dependencies fully — Bevy is compiled once and
+# then cached, and an unoptimized Bevy is unplayably slow in debug builds.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

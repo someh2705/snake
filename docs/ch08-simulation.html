@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CH08 시뮬레이션 시스템 — Worm Arena</title>
+<link rel="stylesheet" href="book.css">
+</head>
+<body data-page="ch08-simulation.html">
+<main id="page">
+<h1>시뮬레이션 시스템 — 의도/상태 분리와 캐시 공유</h1>
+<p class="lede">이동·충돌·먹이·AI 각각의 알고리즘은 평범하다. 가치가 있는 것은 그것들이 ECS 위에서 서로 어떻게 데이터를 주고받도록 배선되었는가다.</p>
+
+<h2>이동 — 하나의 시스템이 세 종류의 지렁이를 굴린다</h2>
+<p class="filepath">src/game/movement.rs</p>
+<pre><code class="rust">pub fn move_worms(
+    time: Res&lt;Time&gt;,                  // FixedUpdate 문맥 → 고정 시계 (4장)
+    world: Res&lt;WorldConfig&gt;,
+    mut worms: Query&lt;
+        (&amp;mut Transform, &amp;mut Heading, &amp;TargetHeading,
+         &amp;Boosting, &amp;WormMass, &amp;mut WormBody),
+        Without&lt;Ghost&gt;,               // 클라이언트 복제본은 제외
+    &gt;,
+) {
+    let dt = time.delta_secs();
+    for (mut transform, mut heading, target, boosting, mass, mut body) in &amp;mut worms {
+        let radius = radius_for_mass(mass.0);
+        let max_turn = turn_rate_for_radius(radius) * dt;       // 굵을수록 둔하게
+        let diff = shortest_angle_diff(heading.0, target.0);
+        heading.0 += diff.clamp(-max_turn, max_turn);
+
+        let can_boost = boosting.0 &amp;&amp; mass.0 &gt; MIN_BOOST_MASS;
+        let step = speed(can_boost) * dt;
+        let position = world.wrap(transform.translation.truncate()
+            + Vec2::from_angle(heading.0) * step);
+
+        transform.translation = position.extend(Z_HEAD);
+        let keep = length_for_mass(mass.0) + spacing_for_radius(radius) * 2.0;
+        body.advance(position, step, keep);   // 7장의 자료구조에 한 점 기록
+    }
+}</code></pre>
+<p>이 시스템에는 "누가 조종하는가"가 없습니다. <code>TargetHeading</code>/<code>Boosting</code>은 의도 컴포넌트이고(2장), 그 의도를 쓰는 자가 입력 시스템(플레이어)이든 <code>ai_steer</code>(봇)든 <code>update_server</code>(원격 플레이어)든 이동 코드는 동일합니다. <strong>새 조종 주체를 추가하는 비용 = 의도 컴포넌트에 쓰는 시스템 하나</strong>입니다. 리플레이(기록된 의도를 재생), 데모 모드(AI가 플레이어 지렁이 조종) 같은 기능이 공짜 사정권에 들어옵니다.</p>
+
+<p>주의 깊게 볼 디테일: <code>world.wrap()</code>이 이동의 일부라는 것. 랩을 별도 시스템으로 빼면 "랩 전 위치를 본 시스템"이 생길 수 있습니다. 위치를 쓰는 지점에서 즉시 정규화해야 <em>월드에 비정규 좌표가 존재하는 순간 자체가 없습니다</em>.</p>
+
+<h2>ColliderCache — 한 번 만들어 둘이 쓴다</h2>
+<p>충돌 검사와 봇 AI는 같은 질문("어디에 몸이 있나")을 합니다. 둘이 각자 쿼리를 돌면 같은 순회가 두 번이고, 봇 7마리가 각자 돌면 여덟 번입니다. 답: 틱당 한 번 평탄화된 캐시를 만들고 공유합니다.</p>
+<p class="filepath">src/game/collision.rs</p>
+<pre><code class="rust">pub struct Collider { pub pos: Vec2, pub radius: f32, pub owner: Entity }
+
+#[derive(Resource, Default)]
+pub struct ColliderCache(pub Vec&lt;Collider&gt;);
+
+pub fn rebuild_collider_cache(
+    mut cache: ResMut&lt;ColliderCache&gt;,
+    heads: Query&lt;(Entity, &amp;Transform, &amp;WormRadius), With&lt;WormBody&gt;&gt;,
+    segments: Query&lt;(&amp;Transform, &amp;WormSegment)&gt;,
+    radii: Query&lt;&amp;WormRadius&gt;,
+) {
+    cache.0.clear();                       // 할당 재사용 — 매 틱 Vec 재생성 없음
+    for (worm, transform, radius) in &amp;heads {
+        cache.0.push(Collider { pos: ..., radius: radius.0, owner: worm });
+    }
+    for (transform, segment) in &amp;segments {
+        let Ok(radius) = radii.get(segment.owner) else { continue };
+        cache.0.push(Collider { pos: ..., radius: radius.0, owner: segment.owner });
+    }
+}</code></pre>
+<p>설계 포인트:</p>
+<ul>
+<li><strong>owner 필드가 규칙을 만든다</strong>: 판정은 <code>collider.owner != 내_엔티티</code> 한 줄 — "내 몸은 안전, 남의 몸은 치명"이라는 slither 규칙이 비교 연산 하나로 표현됩니다. <strong>머리도 캐시에 들어가므로</strong> 정면충돌은 서로가 서로의 콜라이더가 되어 양쪽 다 죽습니다. 특례 코드가 없습니다.</li>
+<li><strong>배치 위치가 정확성을 결정</strong>: 재구축은 <code>Body</code> 세트 <em>뒤</em>(이번 틱 위치 반영), 판정 직전. AI는 <code>Steer</code> 세트에서 <strong>전 틱의 캐시</strong>를 읽는데, 의사결정용 데이터가 16ms 묵은 것은 무해하므로 재구축을 한 번으로 끝낼 수 있습니다 — "정확성이 필요한 소비자 기준으로 갱신 시점을 정하고, 둔감한 소비자는 묵은 것을 쓴다"는 캐시 배치의 일반 원칙입니다.</li>
+<li><strong>규모 산정을 해 두었다</strong>: 8마리 × 평균 80세그먼트 ≈ 640 콜라이더, 판정은 머리 8개 × 640 = ~5천 거리비교/틱 = 60Hz에서 30만 비교/초 — 공간 분할 없이 마이크로초대입니다. 주석에 "지렁이 수십 마리부터 공간 해시"라고 적어 둔 것은, <em>지금 안 하는 최적화의 발동 조건</em>을 코드에 남기는 습관입니다.</li>
+</ul>
+
+<h2>먹이 — 흡입, 섭취, 그리고 원장</h2>
+<p class="filepath">src/game/food.rs — attract_and_eat_food 핵심</p>
+<pre><code class="rust">for (food_entity, food, mut food_transform) in &amp;mut food {
+    for (worm, worm_transform, radius) in &amp;worms {
+        let distance = head.distance(food_pos);
+        if distance &lt; radius.0 + food_transform.scale.x + 2.0 {
+            commands.entity(food_entity).despawn();
+            index.0.remove(&amp;food.id);            // id → entity 색인 정리
+            ledger.eaten.push(food.id);          // 네트워크 원장 (9장)
+            eaten_writer.write(FoodEaten { worm, value: food.value });
+            break;                               // 이 펠릿은 끝
+        }
+        let attract = radius.0 * 4.0;            // 흡입 반경 = 머리의 4배
+        if distance &lt; attract {
+            food_transform.translation +=        // 빨려 들어오는 연출 = 게임필
+                ((head - food_pos) / distance * SUCTION_SPEED * dt).extend(0.0);
+        }
+    }
+}</code></pre>
+<p>섭취가 일으키는 세 가지 후속(성장, 색인 정리, 네트워크 전파)이 <strong>세 가지 다른 메커니즘</strong>으로 처리되는 것을 보세요 — Message(다중 소비자), 리소스 직접 갱신(단일 소유 색인), 원장 push(이질적 시스템으로의 전달). "전부 이벤트로" 같은 단일 도구주의가 아니라 결합 방향에 맞는 도구를 골랐습니다.</p>
+
+<h2>부스트 경제 — 보존 법칙 만들기</h2>
+<pre><code class="rust">// boost_drain (권위 전용): 질량을 태우고, 태운 만큼 꼬리에 떨어뜨린다
+mass.0 = (mass.0 - BOOST_DRAIN_PER_SEC * dt).max(MIN_BOOST_MASS * 0.5);
+trail.0.tick(time.delta());
+if trail.0.just_finished() {
+    spawn_food_authority(/* ... */, body.tail() + jitter, 1.5);
+}</code></pre>
+<p>드랍 주기 0.25s × 펠릿 가치 1.5 ≈ 6/s = 드레인율. <strong>부스트는 질량을 소모하는 게 아니라 공간에 흘리는 것</strong>이고, 추격자가 그 트레일을 주워 먹는 리스크-리워드가 성립합니다. 사망 변환(질량의 60%를 펠릿으로)과 함께, 시스템 전체에서 질량이 근사적으로 보존되도록 잡아 두면 — 맵의 총 먹이량이 폭주하거나 고갈되지 않고 <code>maintain_food</code>의 보충량도 안정됩니다. 수치 밸런싱 전에 <strong>보존 구조부터</strong> 세우는 것이 경제 설계의 순서입니다.</p>
+
+<h2>AI — 후보 채점의 ECS 면모</h2>
+<p>방향 샘플링 자체는 고전 기법이므로 생략하고, Bevy 구현에서 비자명한 부분만:</p>
+<ul>
+<li><strong>생각 주기를 컴포넌트에 내장</strong>: <code>AiControlled { think: Timer(0.2s) }</code>. 봇마다 타이머가 독립이라 스폰 시점이 다르면 자연히 <strong>스태거링</strong>됩니다 — 7마리가 같은 틱에 몰려 채점하는 스파이크가 없습니다. 전역 타이머 리소스로 만들었으면 생기지 않았을 성질입니다.</li>
+<li><strong>점수에 노이즈 항</strong>: <code>+ rng.range_f32(0.0, 2.0)</code>. 같은 펠릿을 향해 봇들이 기계적으로 수렴·동기화하는 것을 깨는 최소 비용 장치.</li>
+<li><strong>도주 판단은 채점의 부산물</strong>: 최고점 방향의 위험치가 임계 초과면 부스트 — 별도의 "위험 평가 패스"가 없습니다. 이미 계산한 것에서 읽어냅니다.</li>
+</ul>
+
+<h2>카메라 줌 — 파생값의 종점</h2>
+<pre><code class="rust">fn zoom_for_radius(radius: f32) -&gt; f32 {
+    (radius / BASE_RADIUS).powf(0.55).clamp(1.0, 2.8)
+}
+// Projection::Orthographic(ortho) → ortho.scale을 지수 평활로 수렴</code></pre>
+<p>지수 0.55는 "굵기가 4배면 시야 ~2.1배" — 선형(4배)이면 거대 지렁이에서 게임이 미니맵이 되고, 너무 완만하면 자기 꼬리가 화면 밖이라 self-awareness가 죽습니다. 상한 2.8은 <strong>스폰 직후의 작은 지렁이가 화면에서 식별 가능해야 한다</strong>는 제약의 역산입니다. 질량 → 굵기 → 줌으로 이어지는 파생 사슬의 모든 단계가 <code>worm.rs</code>의 순수 함수라서, 이런 곡선 조정이 전부 한 파일 안에서 끝납니다.</p>
+</main>
+<script src="book.js"></script>
+</body>
+</html>

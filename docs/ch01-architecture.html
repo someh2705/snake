@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CH01 플러그인 경계와 상태 전이 — Worm Arena</title>
+<link rel="stylesheet" href="book.css">
+</head>
+<body data-page="ch01-architecture.html">
+<main id="page">
+<h1>플러그인 경계와 상태 전이의 실제 타이밍</h1>
+<p class="lede">Unity의 씬+프리팹+매니저 싱글톤 구도가 Bevy에서는 "플러그인 + 상태 + 스케줄"로 어떻게 치환되는가 — 그리고 전이가 일어나는 정확한 프레임 위치.</p>
+
+<h2>플러그인은 모듈이 아니라 "등록의 단위"다</h2>
+<p>Bevy의 <code>Plugin</code>은 코드를 담는 그릇이 아닙니다. <code>build(&amp;self, app)</code> 한 번 호출되어 시스템·리소스·메시지·옵저버를 <strong>스케줄러에 등록</strong>하고 사라지는 일회성 설치자입니다. 이 구분이 중요한 이유는, 등록과 실행의 시점이 완전히 분리되기 때문입니다 — Unity의 <code>Awake</code>에서 초기화 코드를 실행하는 습관을 가져오면 안 됩니다.</p>
+
+<p class="filepath">src/core/mod.rs — 등록의 모든 종류가 들어 있는 플러그인</p>
+<pre><code class="rust">impl Plugin for CorePlugin {
+    fn build(&amp;self, app: &amp;mut App) {
+        app.init_state::&lt;AppScreen&gt;()          // 상태 머신 + scoped-entity 정리 활성화
+            .add_sub_state::&lt;GamePhase&gt;()       // 소스 상태에 종속된 하위 상태
+            .insert_resource(ClearColor(theme::BACKGROUND))
+            .init_resource::&lt;WorldConfig&gt;()     // Default로 생성
+            .init_resource::&lt;SessionMode&gt;()
+            // 디스크 IO는 시작 시 정확히 한 번, 시스템 밖에서.
+            .insert_resource(Leaderboard::load_or_default(LEADERBOARD_PATH))
+            .add_systems(Startup, spawn_camera);
+    }
+}</code></pre>
+
+<ul>
+<li><code>init_resource</code>(Default/FromWorld 생성) vs <code>insert_resource</code>(값 주입) — <code>Leaderboard</code>는 파일 경로와 IO가 필요하므로 후자. 이 한 줄이 "IO는 ECS 진입 전에 끝낸다"는 경계 선언입니다.</li>
+<li><code>build</code> 안에서 <code>app.world_mut()</code>을 만지면 <strong>플러그인 등록 순서에 의존</strong>하는 코드가 됩니다. 실행 시점의 일은 전부 <code>Startup</code> 이후 시스템으로 미루는 것이 규율입니다.</li>
+</ul>
+
+<h2>의존 방향 그래프 — 컴파일러로 강제되는 아키텍처</h2>
+<pre><code class="text">          ┌────────── screens ──────────┐
+          ▼                             ▼
+core ◀── ui          game ◀──────────── net
+ ▲                    ▲ │
+ └────────────────────┘ └─▶ persistence
+</code></pre>
+<p>Rust의 모듈 가시성은 Unity의 어셈블리 정의(asmdef)보다 훨씬 싸게 의존 방향을 강제합니다. 이 그래프에서 읽어야 할 것:</p>
+<ul>
+<li><strong><code>core</code>는 아무도 모릅니다.</strong> 상태·테마·월드 수학·세션 모드라는 <em>어휘</em>만 제공합니다. 어휘 계층이 위를 모르는 한, 게임 장르를 갈아엎어도(실제로 그리드 Snake → 연속 좌표 아레나로 갈아엎음) <code>core</code>는 거의 무사합니다.</li>
+<li><strong><code>game</code>은 <code>net</code>을 모릅니다.</strong> 게임 시스템은 원장(ledger) 리소스에 사실만 기록하고, <code>net</code>이 그것을 드레인합니다(9장). <code>game → net</code> 화살표를 끊는 데 든 비용은 리소스 두 개뿐입니다.</li>
+<li><strong>정직하게 수용한 결합 하나</strong>: <code>game::game_over</code>가 <code>screens::ranking::LastSubmittedRank</code>를 씁니다. "방금 제출한 점수를 랭킹 화면에서 하이라이트"라는 요구 자체가 두 모듈에 걸쳐 있습니다. 이런 경우 가짜 추상화 계층을 만들기보다 주석으로 결합을 명시하는 쪽이 낫다고 판단했습니다 — 모든 결합 제거가 이득은 아닙니다.</li>
+</ul>
+
+<h2>상태 전이는 정확히 언제 일어나는가</h2>
+<p><code>next.set(AppScreen::InGame)</code>은 그 자리에서 아무것도 바꾸지 않습니다. <code>NextState</code> 리소스에 기록될 뿐이고, 실제 전이는 다음 프레임의 <code>StateTransition</code> 스케줄(<code>PreUpdate</code> 직후)에서 일괄 적용됩니다:</p>
+
+<pre><code class="text">프레임 N   : 버튼 옵저버가 next.set(InGame) → NextState에 기록만
+프레임 N+1 : PreUpdate
+             [StateTransition]
+               1. State&lt;AppScreen&gt;: Menu → InGame 교체
+               2. OnExit(Menu) 실행      ← DespawnOnExit(Menu) 엔티티 정리
+               3. OnEnter(InGame) 실행   ← 아레나·지렁이·HUD 스폰 (커맨드 큐잉)
+               4. 커맨드 적용             ← 스폰이 실체화
+               5. 서브스테이트 생성: State&lt;GamePhase&gt; = Running
+             RunFixedMainLoop (FixedUpdate 0~N회) — 이미 새 상태를 본다
+             Update — 갓 스폰된 엔티티가 쿼리에 보인다</code></pre>
+
+<p>이 "지연 + 일괄" 모델의 함의:</p>
+<ul>
+<li>한 프레임 안에서 상태가 반쯤 바뀐 순간을 어떤 시스템도 관찰할 수 없습니다. 같은 프레임에 두 시스템이 서로 다른 상태를 보는 일이 구조적으로 불가능합니다.</li>
+<li><code>OnEnter</code>에서 커맨드로 스폰한 엔티티는 <strong>같은 프레임의 FixedUpdate/Update부터</strong> 쿼리에 보입니다. 이 보장 덕분에 <code>OnEnter(InGame)</code> 체인(<code>reset_run → spawn_arena → spawn_initial_worms → spawn_hud</code>)이 끝난 직후 첫 틱이 안전하게 돕니다.</li>
+<li>전이 중 <code>OnExit</code>가 <code>OnEnter</code>보다 먼저라는 순서는 리소스 재사용 패턴을 가능하게 합니다 — 나가는 화면이 정리한 것을 들어오는 화면이 다시 만들 수 있습니다.</li>
+</ul>
+
+<h2>SubStates — 수명이 상태에 묶인 상태</h2>
+<p class="filepath">src/core/states.rs</p>
+<pre><code class="rust">#[derive(SubStates, Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[source(AppScreen = AppScreen::InGame)]   // InGame일 때만 존재
+pub enum GamePhase {
+    #[default]
+    Running,
+    GameOver,
+}</code></pre>
+<p><code>State&lt;GamePhase&gt;</code> 리소스 자체가 <code>AppScreen::InGame</code> 진입 시 생성되고 이탈 시 <strong>제거</strong>됩니다. 단순한 enum 중첩이 아니라 수명 관리입니다. 이 선택이 사 온 것들:</p>
+<ul>
+<li><strong>이중 정리 스코프</strong>: 게임 엔티티는 <code>DespawnOnExit(AppScreen::InGame)</code>, 게임오버 오버레이는 <code>DespawnOnExit(GamePhase::GameOver)</code>. 서브스테이트가 제거될 때(상위 상태 이탈)도 exit 전이가 발화하므로, InGame을 떠나면 오버레이까지 연쇄 정리됩니다 — 이건 추측이 아니라 <code>bevy_state</code>의 <code>despawn_entities_on_exit_state</code> 소스에서 <code>transition.exited</code> 매칭을 확인한 사실입니다.</li>
+<li><strong>일시정지 불리언의 소멸</strong>: 시뮬레이션 세트 전체에 <code>run_if(in_state(GamePhase::Running))</code> 하나. 죽은 뒤 오버레이 뒤로 아레나가 <em>보이지만 멈춰 있는</em> 상태가 조건 하나로 표현됩니다.</li>
+<li><code>in_state</code>는 상태 리소스가 없으면(메뉴에 있을 때 <code>GamePhase</code>는 존재하지 않음) 패닉이 아니라 <code>false</code>를 반환합니다 — 시그니처가 <code>Option&lt;Res&lt;State&lt;S&gt;&gt;&gt;</code>를 받는 것을 소스로 확인했습니다. 서브스테이트를 런 컨디션에 쓸 때 방어 코드가 필요 없는 근거입니다.</li>
+</ul>
+
+<div class="callout warn">
+<span class="title">0.19: 같은 상태로의 전이도 전이다</span>
+0.18부터 <code>next.set(현재_상태)</code>가 허용되고, 0.19에서는 이때도 <code>OnExit→OnEnter</code>와 <code>DespawnOnExit</code>가 발화합니다. <code>InGame → InGame</code> 전이 한 번이 곧 "완전한 재시작"이 되는 패턴 — 정리·재스폰 코드를 따로 쓸 필요가 없습니다. 의도하지 않았다면 <code>set_if_neq()</code>로 막아야 합니다. 이 동작 변화는 마이그레이션 가이드 <code>despawn_on_same_state_transitions.md</code>에 기록되어 있습니다.
+</div>
+
+<h2>호스트는 죽어도 서버다 — 런 컨디션 합성</h2>
+<p>상태 머신 설계의 마지막 조각은 멀티플레이가 끼어들 때 드러납니다. 호스트의 지렁이가 죽어 <code>GamePhase::GameOver</code>가 되어도, 그 인스턴스는 다른 플레이어들을 위해 시뮬레이션을 계속해야 합니다:</p>
+<p class="filepath">src/game/mod.rs</p>
+<pre><code class="rust">// "Running이거나, 혹은 내가 호스트라면" — 클로저 없이 조건 합성
+let sim_active = in_state(GamePhase::Running).or_else(is_host);
+
+app.add_systems(FixedUpdate,
+    movement::move_worms
+        .in_set(SimSet::Move)
+        .run_if(is_authority.and_then(sim_active.clone())),
+    // ...
+);</code></pre>
+<p>런 컨디션은 <code>bool</code>을 반환하는 시스템이므로 자유 함수(<code>is_host</code>, <code>is_authority</code> — <code>src/core/session.rs</code>)로 정의해 두면 게임 전역에서 합성 가능한 어휘가 됩니다. 0.19에서 컴비네이터 이름이 <code>.and_then</code>/<code>.or_else</code>라는 점(<code>.and</code>는 deprecated), 그리고 lazy 평가가 변화 감지 조건과 상호작용하는 함정은 4장에서 다룹니다.</p>
+</main>
+<script src="book.js"></script>
+</body>
+</html>

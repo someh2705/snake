@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CH04 스케줄과 시간 — Worm Arena</title>
+<link rel="stylesheet" href="book.css">
+</head>
+<body data-page="ch04-scheduling.html">
+<main id="page">
+<h1>스케줄과 시간 — FixedUpdate 누적기와 세 개의 시계</h1>
+<p class="lede">고정 틱이 뭔지는 안다. 모르는 것은 Bevy가 그것을 "프레임 안 어디에서, 몇 번, 어떤 시계로" 돌리는지다 — 그리고 그걸 모르면 실제로 버그를 만든다 (이 프로젝트가 만들었다).</p>
+
+<h2>한 프레임의 해부</h2>
+<pre><code class="text">First
+PreUpdate            ← winit 입력 수집, ButtonInput/KeyboardInput 갱신
+ [StateTransition]   ← 상태 교체 + OnExit/OnEnter (1장)
+RunFixedMainLoop
+  └─ FixedUpdate × 0..N   ← 누적기가 비워질 때까지 반복
+Update               ← 입력 수집, 카메라, HUD, 네트워크 펌프
+PostUpdate           ← Transform 전파, UI 레이아웃
+Last</code></pre>
+
+<p><code>FixedUpdate</code>는 누적기(accumulator) 모델입니다: 프레임 시간이 누적되고, 누적량이 timestep(이 게임은 1/60s)을 넘는 만큼 반복 실행됩니다. 두 극단이 모두 정상 동작입니다:</p>
+<ul>
+<li>144Hz 모니터: 프레임당 약 0.42틱 → <strong>틱이 0회인 프레임</strong>이 주기적으로 발생. FixedUpdate에 둔 시스템은 그 프레임에 아예 안 돕니다 — 시각 보간 없이 FixedUpdate에서 Transform을 직접 쓰면 144Hz에서도 60Hz로만 움직이는 이유.</li>
+<li>긴 프리즈(브레이크포인트, 셰이더 컴파일) 후: 누적된 시간만큼 <strong>틱이 연속 N회</strong> 돕니다. 이 게임에서 충돌 → <code>GameOver</code> 전이가 "다음 StateTransition"까지 적용되지 않으므로, 같은 프레임의 후속 틱에서 죽은 지렁이가 한 번 더 움직일 수 있습니다 — 사망 판정이 멱등이어야 하는(3장) 또 하나의 이유입니다.</li>
+</ul>
+
+<h2>세 개의 시계 — 그리고 실제로 밟은 지뢰</h2>
+<table>
+<tr><th>시계</th><th>접근</th><th>의미</th></tr>
+<tr><td>고정</td><td>FixedUpdate 안의 <code>Res&lt;Time&gt;</code>, 또는 어디서든 <code>Res&lt;Time&lt;Fixed&gt;&gt;</code></td><td>delta = timestep 상수. 누적/반복의 기준</td></tr>
+<tr><td>가상</td><td>Update 안의 <code>Res&lt;Time&gt;</code>, 또는 어디서든 <code>Res&lt;Time&lt;Virtual&gt;&gt;</code></td><td>프레임 시간 (일시정지·배속 반영)</td></tr>
+<tr><td>실제</td><td><code>Res&lt;Time&lt;Real&gt;&gt;</code></td><td>벽시계. 게임 로직에선 거의 안 씀</td></tr>
+</table>
+
+<p>함정은 <strong><code>Res&lt;Time&gt;</code>이 문맥 의존</strong>이라는 점입니다. 같은 타입이 FixedUpdate 안에서는 고정 시계, Update 안에서는 가상 시계입니다. 이 프로젝트의 실제 버그:</p>
+
+<p class="filepath">src/net/client.rs — 스냅샷 보간</p>
+<pre><code class="rust">// 수신(Update 시스템): 가상 시계로 도착 시각 기록
+snapshots.0.push_back(SnapshotFrame { at: time.elapsed_secs(), worms });
+
+// 보간(FixedUpdate 시스템): 여기서 Res&lt;Time&gt;을 쓰면 '고정 시계'를 읽는다!
+// 고정 시계의 elapsed는 가상 시계와 다른 값 → render_time이 다른 축 위의 수가 됨
+pub fn drive_ghosts(
+    time: Res&lt;Time&lt;Virtual&gt;&gt;,   // ✅ 같은 축을 명시적으로 요구
+    fixed_time: Res&lt;Time&lt;Fixed&gt;&gt;, // 틱 폭이 필요한 계산은 따로
+    /* ... */
+) {
+    let render_time = time.elapsed_secs() - INTERP_DELAY;
+    /* ... */
+}</code></pre>
+<p>증상은 "보간이 미묘하게 덜컥거림"처럼 나타나기 때문에 원인을 모르면 네트워크 지터를 의심하게 됩니다. 규칙으로 만들면: <strong>타임스탬프를 두 스케줄에 걸쳐 비교한다면, 양쪽 모두 제네릭 파라미터를 명시한 시계를 쓴다.</strong></p>
+
+<h2>SimSet — 인과를 선언으로 고정</h2>
+<p class="filepath">src/game/mod.rs</p>
+<pre><code class="rust">#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SimSet { Steer, Move, Body, Collide, Consume }
+
+app.configure_sets(FixedUpdate,
+    (SimSet::Steer, SimSet::Move, SimSet::Body, SimSet::Collide, SimSet::Consume)
+        .chain()
+        .run_if(in_state(AppScreen::InGame)),
+);</code></pre>
+<p>다섯 세트의 순서에는 각각 이유가 있습니다 — 이 순서가 깨지면 생기는 버그까지 함께 적어 둡니다:</p>
+<table>
+<tr><th>순서</th><th>이유</th><th>어기면</th></tr>
+<tr><td>Steer → Move</td><td>이번 틱의 의도가 이번 틱 이동에 반영</td><td>조작이 한 틱 늦음 (60Hz라 미세하지만 누적 체감)</td></tr>
+<tr><td>Move → Body</td><td>머리가 옮겨진 뒤 경로 샘플링</td><td>몸이 머리보다 한 틱 뒤 위치에 그려짐</td></tr>
+<tr><td>Body → Collide</td><td>충돌 캐시가 <strong>이번 틱의</strong> 세그먼트 위치로 구축</td><td>한 틱 묵은 위치로 판정 — 고속(부스트)에서 관통/유령 충돌</td></tr>
+<tr><td>Collide → Consume</td><td>같은 틱에 쓴 <code>FoodEaten</code>을 같은 틱에 소비</td><td>성장·점수·브로드캐스트가 한 틱 밀림</td></tr>
+</table>
+<p>세트에 건 <code>run_if</code>는 소속 시스템 전체에 적용되므로, "인게임에서만"이라는 대전제는 한 줄로 끝나고 시스템별 조건은 권위 여부 같은 추가 제약만 다룹니다. 시스템이 어떤 세트에도 안 들어가면 <strong>이 순서 보장 밖에서 병렬 실행</strong>된다는 점도 기억할 것 — 순서가 무관한 시스템(라벨 추적 등)을 일부러 세트 밖 Update에 두는 것 역시 의도적 선택입니다.</p>
+
+<h2>lazy 컴비네이터와 변화 감지의 상호작용</h2>
+<p>0.19의 런 컨디션 컴비네이터는 <code>.and_then</code>/<code>.or_else</code>(lazy)입니다. lazy라는 것은 <strong>앞 조건이 false면 뒤 조건이 평가조차 안 된다</strong>는 뜻이고, 변화 감지형 조건과 결합하면 미묘해집니다:</p>
+<pre><code class="rust">hud::update_score_text.run_if(
+    in_state(AppScreen::InGame).and_then(resource_changed::&lt;Score&gt;),
+)</code></pre>
+<p><code>resource_changed</code>는 "이 <em>조건이 마지막으로 평가된</em> 시점 이후 변경"을 봅니다. 앞 조건이 false인 동안(메뉴에 있는 동안)은 평가되지 않으므로 감지 기준점도 멈춥니다 — 메뉴에서 Score가 바뀌었다면 InGame 재진입 첫 평가에서 그 변경이 <strong>몰아서 감지</strong>됩니다. 이 게임에서는 그게 정확히 원하는 동작(재진입 시 HUD 즉시 갱신)이지만, 반대로 "상태 밖에서의 변경은 무시하고 싶다"면 eager 평가(<code>.and</code> 계열의 eager 변형)나 진입 시 리셋이 필요합니다. <strong>컴비네이터의 평가 시점이 곧 변화 감지의 기준점</strong>이라는 사실은 문서에 잘 드러나지 않는 행동입니다.</p>
+
+<h2>런타임에 timestep 바꾸기</h2>
+<p>1단계 Snake는 먹을 때마다 <code>Time::&lt;Fixed&gt;::set_timestep_hz()</code>로 틱 자체를 가속해 난이도 곡선을 스케줄러 설정만으로 구현했습니다. 2단계에서는 틱을 60Hz로 고정하고 속도를 시뮬레이션 변수(부스트 배수)로 옮겼습니다 — <strong>네트워크 때문입니다</strong>. 스냅샷 발신율이 "틱마다 1/2회"로 틱에 결박되어 있는데 틱 자체가 변하면 클라이언트의 보간 지연 가정(스냅샷 간격의 ~3배)이 흔들립니다. 멀티플레이가 들어오는 순간 timestep은 <em>프로토콜의 일부</em>가 되므로 함부로 움직일 수 없게 됩니다.</p>
+</main>
+<script src="book.js"></script>
+</body>
+</html>

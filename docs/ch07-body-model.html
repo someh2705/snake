@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CH07 WormBody 자료구조 — Worm Arena</title>
+<link rel="stylesheet" href="book.css">
+</head>
+<body data-page="ch07-body-model.html">
+<main id="page">
+<h1>WormBody 자료구조 — 경로 추적 바디의 산술</h1>
+<p class="lede">"몸은 머리가 지나간 길"이라는 한 문장을 실제 자료구조로 만들면, 인덱스 규약·트리밍 불변식·토러스 예외라는 세 가지 산술 문제가 나온다. 셋 다 풀어 본다.</p>
+
+<h2>표현의 선택</h2>
+<p>세그먼트를 개별 엔티티로 시뮬레이션(서로 따라가게)하는 대신, 머리의 경로를 기록하고 경로 위에 세그먼트를 <strong>배치</strong>합니다. 이 선택의 결정적 수익은 멀티플레이입니다 — 경로가 머리 위치의 함수이므로, 원격 복제본은 머리 스트림만 받으면 몸 전체를 로컬에서 재구성합니다(10장). 자료구조:</p>
+
+<p class="filepath">src/game/components.rs</p>
+<pre><code class="rust">pub struct PathPoint {
+    pub pos: Vec2,
+    pub step: f32,   // 이 점에서 '다음 옛 점'까지의 호 거리. 최고(最古) 점은 0
+}
+
+pub struct WormBody {
+    path: VecDeque&lt;PathPoint&gt;,   // front = 최신(머리), back = 최고(꼬리)
+    path_len: f32,               // 보관 중인 총 호 길이 (캐시)
+    pub segments: Vec&lt;Entity&gt;,   // 시각 세그먼트, 머리 인접 순
+}</code></pre>
+
+<h2>인덱스 규약 — step은 어느 구간의 길이인가</h2>
+<p>이 구조의 모든 산술은 한 가지 규약에서 나옵니다: <strong><code>path[i].step</code> = 점 i에서 점 i+1(한 단계 옛 점)까지의 호 거리</strong>. 따라서 머리에서 점 k까지의 누적 호 거리는:</p>
+<pre><code class="text">cum(k) = path[0].step + path[1].step + ... + path[k-1].step
+         (cum(0) = 0 — 머리 자신)
+
+머리 ●──step₀──●──step₁──●──step₂──● 꼬리(step=0)
+   path[0]   path[1]   path[2]   path[3]</code></pre>
+<p>왜 유클리드 거리가 아니라 "이동한 호 거리"를 따로 저장하는가 — <strong>토러스 때문입니다</strong>. 머리가 경계를 넘어 텔레포트한 틱에는 인접 두 점의 유클리드 거리가 맵 너비(~4000)에 달하지만 실제 이동량은 한 틱치(~3)입니다. 호 거리를 별도 기록하지 않으면 그 틱 이후 모든 세그먼트 배치가 4000 유닛만큼 어긋납니다.</p>
+
+<h2>advance — 추가와 트리밍의 불변식</h2>
+<pre><code class="rust">pub fn advance(&amp;mut self, pos: Vec2, step: f32, keep_len: f32) {
+    self.path.push_front(PathPoint { pos, step });
+    self.path_len += step;
+    while self.path.len() &gt; 2 {
+        let second_last = self.path.len() - 2;
+        let removable = self.path[second_last].step;  // 꼬리 쪽 마지막 구간
+        if self.path_len - removable &lt; keep_len {
+            break;            // 지우면 몸 길이보다 짧아짐 — 중단
+        }
+        self.path.pop_back();
+        self.path_len -= removable;
+        let last = self.path.len() - 1;
+        self.path[last].step = 0.0;   // 새 최고점의 규약 복원
+    }
+}</code></pre>
+<p>트리밍의 미묘한 부분: 최고점을 지울 때 사라지는 호는 최고점 <em>자신의</em> step(규약상 0)이 아니라 <strong>끝에서 둘째 점의 step</strong>입니다. 지운 뒤에는 새 최고점의 step을 0으로 되돌려 규약을 복원합니다. 유지되는 불변식 두 개:</p>
+<ul>
+<li><code>path_len == Σ path[i].step</code> (증분 갱신이 정확함)</li>
+<li><code>path_len ≥ keep_len</code> 또는 <code>path.len() == 2</code> (몸을 그릴 충분한 경로가 항상 있음)</li>
+</ul>
+<p><code>keep_len</code>은 <code>length_for_mass(mass) + spacing × 2</code> — 몸 길이에 보간 여유 한 구간을 더한 값입니다. 메모리는 자연히 유계: 60Hz, 기본 속도 180u/s면 점 간격 3u, 최대 몸 2500u → 지렁이당 최대 ~850점 = <strong>~10KB</strong>. 트리밍이 매 틱 amortized O(1)이므로(추가 1点, 제거 평균 1点) 별도 압축이 필요 없습니다.</p>
+
+<h2>sample_segments — 단일 패스 배치</h2>
+<p>세그먼트 i의 위치는 "머리 뒤 호 거리 (i+1)×spacing 지점"입니다. 각 세그먼트마다 경로를 새로 걸으면 O(점수×세그먼트수)이지만, 목표 호 거리들이 단조증가하므로 <strong>한 번의 워크에서 전부 배출</strong>할 수 있습니다:</p>
+<pre><code class="rust">pub fn sample_segments(&amp;self, spacing: f32, count: usize, world: &amp;WorldConfig) -&gt; Vec&lt;Vec2&gt; {
+    let mut out = Vec::with_capacity(count);
+    let mut next_arc = spacing;   // 다음에 배출할 목표 호 거리
+    let mut acc = 0.0;            // 현재 구간 시작까지의 누적 호
+    'walk: for i in 0..self.path.len().saturating_sub(1) {
+        let step = self.path[i].step;
+        while acc + step &gt;= next_arc {        // 이 구간 안에 목표가 (여러 개) 있다
+            let a = self.path[i].pos;
+            let b = self.path[i + 1].pos;
+            let pos = if step &lt;= 1e-4 {
+                a                              // 길이 0 구간(스폰 직후) 가드
+            } else {
+                let t = ((next_arc - acc) / step).clamp(0.0, 1.0);
+                if world.is_wrap_jump(a, b) {
+                    if t &lt; 0.5 { a } else { b }   // 랩 구간: 보간 금지, 스냅
+                } else {
+                    a.lerp(b, t)
+                }
+            };
+            out.push(pos);
+            next_arc += spacing;
+            if out.len() == count { break 'walk; }
+        }
+        acc += step;
+    }
+    while out.len() &lt; count { out.push(self.tail()); }  // 경로 부족분은 꼬리에 적층
+    out
+}</code></pre>
+<p>읽을 때 주목할 점 세 가지:</p>
+<ul>
+<li><strong>내부 while</strong>: 한 구간(step)이 spacing보다 길면 같은 구간에서 여러 세그먼트가 배출됩니다. 부스트로 step이 커진 틱에 필요한 처리입니다.</li>
+<li><strong>랩 스냅</strong>: <code>is_wrap_jump</code>(두 점의 좌표차가 반 맵 초과)인 구간을 lerp하면 세그먼트가 맵 한가운데에 찍힙니다. t 기준으로 가까운 끝점에 스냅 — 시각적으로는 몸이 경계에서 한 칸 단위로 "건너가는" 모습이 되는데, 차원 이동이라는 연출과 정확히 합치합니다.</li>
+<li><strong>꼬리 적층</strong>: 성장 직후엔 경로가 몸보다 짧습니다. 남는 세그먼트를 꼬리 위치에 겹쳐 두면 지렁이가 전진하면서 자연스럽게 "풀려나옵니다" — slither.io의 성장 연출이 공짜로 나옵니다.</li>
+</ul>
+
+<h2>세그먼트 엔티티 동기화</h2>
+<p>위치 계산과 별개로, 세그먼트 <em>엔티티 수</em>를 목표치에 맞추는 일은 <code>update_bodies</code>(<code>src/game/worm.rs</code>)가 합니다: 목표 수 = <code>length/spacing</code>(최소 3), 부족하면 꼬리 위치에 스폰, 넘치면 뒤에서 despawn, 그리고 <code>sample_segments</code> 결과를 <code>Transform</code>에 복사. 렌더 리소스는 전 세그먼트가 <strong>단위원 메시 하나 + 팔레트당 머티리얼 하나</strong>를 공유하고 크기는 <code>Transform::scale</code>로만 표현합니다 — 수백 엔티티가 에셋을 늘리지 않습니다.</p>
+
+<h2>성질을 테스트로 고정</h2>
+<p class="filepath">src/game/components.rs — 테스트 발췌</p>
+<pre><code class="rust">#[test]
+fn segments_sample_back_along_the_path() {
+    // +X로 10u씩 5틱 전진한 직선 경로에서, 15u 간격 세 점은
+    // 정확히 x = 35, 20, 5 에 떨어져야 한다 (구간 내부 lerp 검증)
+    let segments = straight_body().sample_segments(15.0, 3, &amp;world);
+    assert_eq!(segments[0], Vec2::new(35.0, 0.0));
+    assert_eq!(segments[1], Vec2::new(20.0, 0.0));
+    assert_eq!(segments[2], Vec2::new(5.0, 0.0));
+}
+
+#[test]
+fn path_is_trimmed_to_keep_len() {
+    // keep_len=50, step=10으로 100틱 → 보관 점수가 ~6-7개에서 수렴해야 한다
+    assert!(body.path.len() &lt;= 8);
+}</code></pre>
+<p>두 테스트가 고정하는 것은 구현이 아니라 <strong>성질</strong>입니다 — 보간의 정확한 산술과 메모리 유계성. 내부 표현(VecDeque, step 규약)을 바꿔도 이 둘이 통과하면 게임과 넷코드는 무사합니다. ECS 게임에서 단위 테스트할 가치가 있는 것이 바로 이런 "시스템 밖의 순수 산술"입니다(12장).</p>
+</main>
+<script src="book.js"></script>
+</body>
+</html>

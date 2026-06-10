@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CH09 renet2 코어 통합 — Worm Arena</title>
+<link rel="stylesheet" href="book.css">
+</head>
+<body data-page="ch09-netcode.html">
+<main id="page">
+<h1>renet2 코어 통합 — RC 엔진에서의 넷코드</h1>
+<p class="lede">호스트 권위 모델 자체는 상식이다. 이 챕터의 본론은 둘이다: 버전 잠금 래퍼 없이 transport를 직접 펌프하는 법, 그리고 게임 코드에서 네트워크 분기를 완전히 제거한 원장 패턴.</p>
+
+<h2>의존성 결정 — 래퍼의 소스를 먼저 읽어라</h2>
+<p>0.19는 RC라서 <code>bevy_renet2</code>·<code>bevy_replicon</code>·<code>lightyear</code> 같은 bevy-버전-잠금 크레이트가 존재하지 않습니다. 그런데 <code>bevy_renet2</code>의 소스를 열어 보면 하는 일이 사실상 둘뿐입니다: ① <code>RenetClient/Server</code>와 transport를 리소스로 노출, ② 매 프레임 <code>update</code>/<code>send_packets</code> 호출. 코어 <code>renet2</code>/<code>renet2_netcode</code>는 bevy 의존이 0이므로(의존: bytes, log, octets — <code>cargo tree</code>로 확인), 그 30줄을 직접 쓰면 버전 잠금이 사라집니다:</p>
+
+<p class="filepath">src/net/server.rs — 펌프 루프의 골격</p>
+<pre><code class="rust">#[derive(Resource)]
+pub struct NetServer {
+    pub server: RenetServer,
+    pub transport: NetcodeServerTransport,
+}
+
+pub fn update_server(time: Res&lt;Time&gt;, mut net: ResMut&lt;NetServer&gt;, /* ... */) {
+    // 구조체 분해 — net.server와 net.transport를 동시에 &amp;mut으로 쓰려면
+    // ResMut를 두 번 deref하면 안 되고(E0499) 한 번 분해해야 한다
+    let NetServer { server, transport } = &amp;mut *net;
+    server.update(time.delta());                    // 타임아웃·재전송 타이머
+    transport.update(time.delta(), server);         // UDP 수신 → 채널 분배
+    while let Some(event) = server.get_event() { /* 접속/이탈 */ }
+    for client_id in server.clients_id() { /* 채널별 수신 */ }
+}
+// 프레임 후반: transport.send_packets(server)  ← 큐잉된 송신을 실제 UDP로</code></pre>
+
+<p>0.11 API에서 컴파일러와 싸운 지점들 (실제 에러 → 해법):</p>
+<table>
+<tr><th>에러</th><th>원인</th><th>해법</th></tr>
+<tr><td><code>ConnectionConfig::default()</code> 없음</td><td>0.11에서 생성자 정리됨</td><td><code>ConnectionConfig::from_shared_channels(DefaultChannel::config())</code></td></tr>
+<tr><td><code>?</code>가 <code>NetcodeError</code>를 io::Error로 변환 못 함</td><td>소켓 래퍼의 에러 타입이 다름</td><td><code>NativeSocket::new(udp).map_err(std::io::Error::other)?</code></td></tr>
+<tr><td>E0499 (이중 가변 빌림)</td><td><code>net.transport.x(&amp;mut net.server)</code> — ResMut 이중 deref</td><td>위처럼 구조체 분해 후 필드별 빌림</td></tr>
+</table>
+
+<h2>채널 — 보장 수준을 데이터 성격에 맞춘다</h2>
+<table>
+<tr><th>채널</th><th>싣는 것</th><th>왜</th></tr>
+<tr><td>ReliableOrdered</td><td>Welcome(전체 월드) · 스폰/개명/사망 · 먹이 생성/소멸</td><td>유실되면 양쪽 상태가 <strong>영구히</strong> 어긋나는 사건들. 순서 보장은 "스폰 전에 사망 도착" 같은 역전 제거</td></tr>
+<tr><td>Unreliable</td><td>입력(30Hz) · 스냅샷(30Hz)</td><td>다음 것이 곧 오는 스트림 — 재전송된 옛 스냅샷은 도착 시점에 이미 쓰레기</td></tr>
+</table>
+<p>직렬화는 <code>postcard</code>(serde 호환, 초소형 바이너리 — bincode는 유지보수 중단 상태라 배제). <code>Vec2</code>는 serde 미구현이므로 와이어 타입은 <code>[f32; 2]</code>로 두고 경계에서 <code>.into()</code> 변환합니다 — <strong>와이어 포맷에 엔진 타입을 넣지 않는 것</strong>은 프로토콜 안정성의 기본기이기도 합니다.</p>
+
+<h2>접속 시퀀스와 deferred command 함정</h2>
+<pre><code class="text">Client                         Host
+  │── netcode 핸드셰이크 ────────▶│  (renet2가 처리)
+  │                              │ ServerEvent::ClientConnected
+  │                              │  ├ spawn_worm + NetControlled  ← 커맨드 큐잉!
+  │◀─────────── Welcome ─────────│  ├ 기존 월드 스냅샷 + 신규 지렁이
+  │── Hello { name } ───────────▶│  └ WormSpawned을 다른 클라이언트에
+  │◀──── WormRenamed(브로드캐스트)│  (이름 도착 후 개명 전파)
+  │◀═══ Snapshot 30Hz ══════════│</code></pre>
+
+<p>여기에 이 프로젝트가 밟은 함정이 있습니다. <code>ClientConnected</code> 처리에서 신규 지렁이를 <code>commands.spawn</code>으로 만든 직후 Welcome을 구축하는데 — <strong>커맨드는 시스템이 끝나야 적용되므로</strong> 같은 시스템 안의 쿼리에는 신규 지렁이가 없습니다. Welcome을 쿼리로만 만들면 접속자 본인의 지렁이가 빠진 월드가 전송됩니다:</p>
+<pre><code class="rust">// 쿼리는 '지금 적용된 월드'만 본다 — 방금 큐잉한 스폰은 안 보인다
+let mut inits: Vec&lt;WormInit&gt; = worms.iter().map(/* 기존 지렁이들 */).collect();
+inits.push(WormInit { id, name, pos, heading, mass: START_MASS });  // 수동 합류</code></pre>
+<p>일반화하면: <strong>"커맨드로 만든 것 + 쿼리로 읽은 것"을 한 시스템에서 합성할 때는 커맨드 분량을 손으로 보태야 합니다.</strong> 이 규칙은 네트워크가 아니라 Bevy의 실행 모델에서 나오는 것이라, UI든 게임플레이든 같은 형태로 재발합니다.</p>
+
+<p>이름이 Welcome 이후에 도착하는 것(Hello)도 의도된 비대칭입니다 — 접속을 이름 수신까지 지연시키는 대신, 임시 이름(<code>Player-N</code>)으로 즉시 입장시키고 <code>WormRenamed</code>로 따라잡습니다. 게임 입장 지연이 UX에 더 해롭다는 판단입니다.</p>
+
+<h2>원장(ledger) 패턴 — game → net 화살표 절단</h2>
+<p>게임 시스템은 복제할 사실을 리소스에 기록만 합니다:</p>
+<pre><code class="rust">// game/food.rs — 네트워크의 존재를 모른다
+ledger.spawned.push((id, position, value));
+ledger.eaten.push(food.id);
+
+// game/death.rs — 마찬가지
+deaths.0.push((id.0, net_controlled.map(|n| n.client)));</code></pre>
+<p>호스트의 <code>broadcast_state</code>(FixedUpdate, Consume 세트 뒤)가 틱마다 드레인해 송신하고, 서버가 없으면 <code>clear_ledgers</code>가 그냥 비웁니다:</p>
+<p class="filepath">src/net/mod.rs</p>
+<pre><code class="rust">app.add_systems(Update,
+    clear_ledgers.run_if(not(resource_exists::&lt;NetServer&gt;)));</code></pre>
+<p>이 패턴의 회계:</p>
+<ul>
+<li><strong>비용</strong>: 리소스 2개, 솔로 모드에서 틱당 빈 Vec 두 개 clear.</li>
+<li><strong>수익</strong>: 게임플레이 코드에 <code>if multiplayer</code> 분기 0개. 솔로에서 검증된 게임 로직이 호스트 모드에서 <em>그대로</em> 권위 시뮬레이션이 됩니다. 복제 대상을 추가할 때(예: 파워업) 게임 코드는 원장 한 줄, 네트워크 코드는 드레인 한 줄.</li>
+<li><strong>한계</strong>: 원장은 "사실의 단방향 흐름"에만 맞습니다. 클라이언트의 요청을 검증-거부하는 양방향 상호작용(인벤토리 거래 등)은 다른 구조가 필요합니다.</li>
+</ul>
+
+<h2>실패 경로 — 네트워크는 항상 강등으로</h2>
+<pre><code class="rust">// 서버 기동 실패(포트 점유 등) → 솔로로 강등하고 게임은 계속
+Err(error) =&gt; {
+    error!("could not start server ({error}); falling back to solo");
+    *mode = SessionMode::Solo;
+}
+// 클라이언트: 접속 유실 → 메뉴로
+if client.is_disconnected() { next_screen.set(AppScreen::Menu); }
+// 호스트: 클라이언트 이탈 → 죽음으로 취급 (시체가 먹이로, 타인에게 전파)
+ServerEvent::ClientDisconnected { .. } =&gt;
+    commands.trigger(WormDied { worm }),</code></pre>
+<p>마지막 줄이 특히 마음에 드는 결정입니다 — "접속 종료"라는 네트워크 사건을 <strong>게임 어휘(죽음)로 번역</strong>해 기존 옵저버에 던지면, 시체 변환·전파·정리가 전부 따라옵니다. 네트워크 계층이 게임 규칙을 새로 만들지 않고 기존 규칙을 호출하는 모양새가, 두 모듈의 올바른 역할 분담을 그대로 보여줍니다.</p>
+</main>
+<script src="book.js"></script>
+</body>
+</html>

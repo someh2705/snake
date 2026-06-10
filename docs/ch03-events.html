@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CH03 Message vs Observer — Worm Arena</title>
+<link rel="stylesheet" href="book.css">
+</head>
+<body data-page="ch03-events.html">
+<main id="page">
+<h1>Message vs Observer — 커맨드 플러시의 의미론</h1>
+<p class="lede">0.19에서 EventWriter/EventReader는 사라졌다. 후계자 둘의 실행 모델은 근본적으로 다르고, 그 차이를 모르면 "즉시 실행"이라는 말에 속는다.</p>
+
+<h2>이원화의 실체</h2>
+<table>
+<tr><th></th><th><code>Message</code> (버퍼드)</th><th><code>Event</code> + Observer (즉시)</th></tr>
+<tr><td>등록</td><td><code>app.add_message::&lt;M&gt;()</code></td><td><code>app.add_observer(시스템)</code></td></tr>
+<tr><td>발신</td><td><code>MessageWriter::write()</code></td><td><code>commands.trigger(...)</code></td></tr>
+<tr><td>수신</td><td>각 시스템의 <code>MessageReader</code> 커서</td><td><code>fn f(e: On&lt;E&gt;, ...일반 파라미터)</code></td></tr>
+<tr><td>실행 시점</td><td>수신 시스템의 차례가 왔을 때 (pull)</td><td>트리거를 담은 <strong>커맨드가 적용되는 플러시 지점</strong> (push)</td></tr>
+<tr><td>버퍼 수명</td><td>2프레임 (이중 버퍼) — 늦게 읽으면 유실</td><td>버퍼 없음 — 구독자가 없으면 그냥 소멸</td></tr>
+<tr><td>병렬성</td><td>리더들이 병렬 실행 가능</td><td>옵저버는 <code>&amp;mut World</code> 독점 시점에 직렬 실행</td></tr>
+</table>
+
+<h2>"즉시"의 정확한 의미</h2>
+<p><code>commands.trigger(WormDied { worm })</code>는 옵저버를 그 자리에서 호출하지 않습니다. 트리거는 <strong>커맨드 큐에 들어가고</strong>, 그 커맨드가 적용되는 다음 동기화 지점 — 보통 해당 시스템이 끝나고 스케줄러가 커맨드를 플러시할 때 — 에 옵저버가 실행됩니다:</p>
+
+<pre><code class="text">FixedUpdate 안에서:
+  check_collisions 실행 ── trigger(WormDied) 큐잉
+  └─ 시스템 종료 → 커맨드 플러시
+       ├─ on_worm_died 옵저버 실행   ← 여기. 같은 틱, 다음 시스템 전
+       │    └─ 옵저버가 큐잉한 커맨드(despawn 등)도 연쇄 플러시
+       └─ 다음 시스템(consume 세트)은 이미 죽음이 처리된 월드를 본다</code></pre>
+
+<p>"같은 프레임 안에서, 발생 지점 바로 뒤, 후속 시스템 전"이 보장됩니다. 반면 <code>Message</code>는 리더 시스템이 <em>언제 스케줄되어 있느냐</em>에 따라 같은 틱(라이터보다 뒤에 배치된 경우)일 수도, 다음 프레임일 수도 있습니다. 이 프로젝트는 <code>FoodEaten</code>의 라이터(Collide 세트)와 리더들(Consume 세트)을 <code>chain()</code>으로 순서 고정해 같은 틱 소비를 보장합니다.</p>
+
+<h2>선택 기준 — 이 프로젝트의 두 사례</h2>
+
+<h3>FoodEaten: 다중 소비자 스트림 → Message</h3>
+<p class="filepath">src/game/events.rs</p>
+<pre><code class="rust">#[derive(Message, Debug)]
+pub struct FoodEaten { pub worm: Entity, pub value: f32 }</code></pre>
+<p>한 번의 먹기를 <code>apply_food_mass</code>(성장)와 호스트의 브로드캐스터가 <strong>각자의 커서로</strong> 독립 소비합니다. 커서가 시스템별이라는 점이 핵심입니다 — 소비자를 추가(효과음, 통계, 파티클)해도 기존 코드 무변경이고, 각 소비자는 자기가 안 읽은 것만 봅니다. 옵저버로 만들었다면 소비자가 늘 때마다 옵저버 등록이 늘고, 전부 직렬 실행됩니다.</p>
+
+<h3>WormDied: 한 번의 사실, 문맥별 결과 → Observer</h3>
+<p>죽음은 "정확히 한 번, 즉시, 빠짐없이" 처리되어야 하고 — 무엇보다 <strong>그 의미가 문맥마다 다릅니다</strong>. 옵저버 하나가 모든 문맥을 캡슐화합니다:</p>
+<p class="filepath">src/game/death.rs (구조 요약)</p>
+<pre><code class="rust">pub fn on_worm_died(
+    died: On&lt;WormDied&gt;,
+    mode: Res&lt;SessionMode&gt;,
+    // Commands, 쿼리들, 원장들...
+) {
+    let Ok((id, mass, body, is_player, is_ai, net)) = worms.get(died.worm) else {
+        return;  // 이미 처리됨 — 정면충돌로 양쪽이 서로를 죽인 경우의 재진입 가드
+    };
+    // 1) 권위(Solo/Host)에서만: 시체 → 펠릿 변환 (세그먼트 위치 기반)
+    // 2) 공통: 세그먼트·이름표·머리 despawn (Entity 참조를 따라)
+    // 3) 결과 분기:
+    //    PlayerControlled → Score 확정 + GamePhase::GameOver
+    //    AiControlled(권위) → AiRespawn 타이머 엔티티 스폰
+    //    NetControlled → DeathLedger에 (id, client) 기록 → 호스트가 브로드캐스트
+}</code></pre>
+
+<p>이 옵저버가 호출되는 세 문맥을 보면 설계의 수익이 분명해집니다:</p>
+<ol>
+<li><strong>권위 충돌 판정</strong>: <code>check_collisions</code>가 트리거 — 전체 로직 실행.</li>
+<li><strong>클라이언트가 서버의 사망 메시지 수신</strong>: <code>net/client.rs</code>가 복제본 엔티티로 같은 이벤트를 트리거 — 권위가 아니므로 펠릿 변환만 자연히 건너뛰고, 복제본 정리와 (내 지렁이면) GameOver 전환은 동일 코드.</li>
+<li><strong>호스트에서 클라이언트 접속 종료</strong>: 연결 해제를 죽음으로 취급해 트리거 — 시체가 먹이가 되고 다른 클라이언트에 전파.</li>
+</ol>
+<p>"죽음이 무엇을 의미하는가"가 단 한 곳에 정의되어 있으므로, 새 죽음 경로(예: 독 장판)를 추가해도 <code>trigger</code> 한 줄이면 모든 문맥이 따라옵니다.</p>
+
+<div class="callout warn">
+<span class="title">재진입 가드의 필요성</span>
+정면충돌 틱에는 <code>WormDied</code>가 양쪽에서 두 번 트리거될 수 있고, 첫 옵저버 실행이 이미 상대를 despawn 큐에 넣었을 수 있습니다. 옵저버 첫 줄의 <code>let Ok(...) = worms.get(worm) else return</code>이 그 중복을 흡수합니다. 옵저버는 즉시 실행되는 만큼 <strong>"이미 처리된 대상"에 대한 멱등성</strong>을 항상 생각해야 합니다.
+</div>
+
+<h2>엔진 내장 메시지 소비 — 두 입력 API의 역할 분담</h2>
+<p>키보드는 같은 장치에 두 개의 추상화가 있고, 이 게임은 둘 다 씁니다:</p>
+<table>
+<tr><th>API</th><th>성격</th><th>이 게임의 용도</th></tr>
+<tr><td><code>Res&lt;ButtonInput&lt;KeyCode&gt;&gt;</code></td><td>물리 키의 현재 상태 (배열 무관)</td><td>조향 A/D, 부스트 Space — "지금 눌려 있나"</td></tr>
+<tr><td><code>MessageReader&lt;KeyboardInput&gt;</code></td><td>논리 키 이벤트 스트림 (<code>Key::Character</code>)</td><td>이름·IP 타이핑 — "무엇이 입력되었나"</td></tr>
+</table>
+<p>텍스트 입력에서 배운 디테일 하나: 게임오버 진입 시 <code>ResMut&lt;Messages&lt;KeyboardInput&gt;&gt;::clear()</code>로 버퍼를 비웁니다. 죽는 순간까지 누르던 WASD가 2프레임 버퍼에 남아 있다가 이름 필드에 "wwdd"로 새는 것을 막는 조치입니다 — 버퍼드 메시지의 2프레임 수명이 만드는 전형적인 경계 버그입니다.</p>
+
+<h2>결정 흐름 요약</h2>
+<pre><code class="text">이 사건의 소비자가 여럿이거나 늘어날 예정인가?
+ ├─ 예 → Message (+ 라이터/리더 세트 순서를 chain으로 고정)
+ └─ 아니오 → 발생 즉시, 후속 시스템 전에 처리되어야 하나?
+      ├─ 예 → Event + Observer (멱등성 가드 잊지 말 것)
+      └─ 아니오 → 그냥 리소스/컴포넌트에 상태로 기록하라
+                  (모든 것이 이벤트일 필요는 없다)</code></pre>
+</main>
+<script src="book.js"></script>
+</body>
+</html>

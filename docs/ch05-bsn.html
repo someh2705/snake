@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CH05 BSN — Worm Arena</title>
+<link rel="stylesheet" href="book.css">
+</head>
+<body data-page="ch05-bsn.html">
+<main id="page">
+<h1>BSN — 씬 합성·패칭·동적 생성</h1>
+<p class="lede">0.19의 차세대 씬 시스템. UXML/UI Toolkit과 비슷해 보이지만, 핵심은 마크업이 아니라 "패치 가능한 템플릿의 합성 대수"다.</p>
+
+<h2>지형 정리 — 0.19에서 'scene'이라는 단어</h2>
+<p>0.19에서 <code>bevy_scene</code> 크레이트는 <strong>BSN</strong>이 차지했고, 구 씬 시스템(직렬화된 World, GLTF 스폰)은 <code>bevy_world_serialization</code>으로 이사했습니다(<code>SceneRoot</code> → <code>WorldAssetRoot</code> 등 전면 개명). 검색하다 만나는 "Bevy scene" 자료의 대부분은 구 시스템 이야기이므로 시대 구분이 필요합니다.</p>
+
+<h2>실행 모델: Scene은 데이터가 아니라 변환이다</h2>
+<p><code>bsn!</code> 블록은 UI 트리를 만들지 않습니다. <code>Scene</code> 트레이트의 구현체 — <code>ResolvedScene</code>(엔티티 청사진)에 자신을 <strong>적용하는 변환</strong> — 를 만듭니다:</p>
+<pre><code class="rust">pub trait Scene {
+    fn resolve(self, ctx: &amp;mut ResolveContext, scene: &amp;mut ResolvedScene) -&gt; Result&lt;...&gt;;
+}
+// 튜플도 Scene: (A, B, C).resolve = A 적용 → B 적용 → C 적용
+// Vec&lt;S: Scene&gt;은 SceneList (엔티티 '목록'의 청사진)
+// Box&lt;dyn Scene&gt;도 Scene (SceneBox 우회를 통해)</code></pre>
+<p>"변환의 순차 적용"이라는 모델에서 BSN의 두 가지 능력이 나옵니다.</p>
+
+<h3>패칭 — 부분 명세의 병합</h3>
+<p><code>Health { current: 100 }</code>은 생성자가 아니라 <strong>current 필드만 만지는 패치</strong>입니다. 같은 컴포넌트에 패치가 여러 번 적용되면 병합되고, 언급 안 된 필드는 기본값 또는 앞선 패치 값을 유지합니다. 위젯 함수가 강력해지는 근거입니다:</p>
+
+<p class="filepath">src/screens/menu.rs — 위젯 합성 + 패치 + 옵저버 부착</p>
+<pre><code class="rust">(
+    widgets::menu_button("Join")          // ① 위젯의 템플릿들이 합쳐지고
+    Node { width: px(120), height: px(46) } // ② 그 위에 크기만 덧패치
+    on(|_: On&lt;Pointer&lt;Press&gt;&gt;,            // ③ 옵저버 부착
+        address: Res&lt;JoinAddress&gt;,
+        mut mode: ResMut&lt;SessionMode&gt;,
+        mut next: ResMut&lt;NextState&lt;AppScreen&gt;&gt;| {
+        match address.parse() {
+            Ok(server_addr) =&gt; {
+                *mode = SessionMode::Client { server_addr };
+                next.set(AppScreen::InGame);
+            }
+            Err(error) =&gt; warn!("invalid join address: {error}"),
+        }
+    })
+),</code></pre>
+<p>②가 동작하는 이유가 바로 패치 병합입니다 — <code>menu_button</code>이 정의한 <code>Node</code>(240×58, 가운데 정렬, 라운드)에서 width/height만 교체되고 나머지는 살아남습니다. 위젯에 "크기 파라미터"를 뚫을 필요가 없습니다. ③의 클로저는 완전한 Bevy 시스템이라 임의의 시스템 파라미터를 받습니다 — UI 콜백과 게임 상태 사이에 별도의 바인딩 계층이 필요 없는 이유입니다.</p>
+
+<h3>합성 vs 상속 — 캐싱이 가른다</h3>
+<table>
+<tr><th></th><th>인라인 합성 <code>my_scene()</code></th><th>상속 <code>:my_scene</code></th></tr>
+<tr><td>동작</td><td>호출 결과의 미해석 템플릿을 현재 엔티티에 병합</td><td>대상을 <strong>먼저 완전 해석(resolve)</strong>한 뒤 그 위에 패치</td></tr>
+<tr><td>파라미터</td><td>가능</td><td>무파라미터 함수만</td></tr>
+<tr><td>캐싱</td><td>없음 — 매번 재계산</td><td>무파라미터면 해석 결과가 <strong>캐시되어 공유</strong></td></tr>
+<tr><td>용도</td><td>파라미터 있는 위젯, 일회성 조합</td><td>여러 곳에서 반복되는 무거운 공통 씬</td></tr>
+</table>
+<p>이 프로젝트의 위젯은 전부 파라미터(라벨)를 받으므로 합성을 씁니다. 스타일 시트처럼 쓰이는 무거운 공통 씬이 생기면 상속이 수익 구간입니다.</p>
+
+<h2>런타임 데이터로 씬 만들기 — 랭킹 화면</h2>
+<p>BSN의 약점처럼 보이는 "정적 마크업"은 <code>{표현식}</code> 스플라이스와 <code>SceneList</code> 구현으로 뚫립니다. 행 수가 데이터에 달린 리더보드:</p>
+<p class="filepath">src/screens/ranking.rs</p>
+<pre><code class="rust">// 서로 다른 씬 타입(빈 안내문 vs 행)을 한 리스트에 — Box&lt;dyn Scene&gt;
+let rows: Vec&lt;Box&lt;dyn Scene&gt;&gt; = if leaderboard.entries().is_empty() {
+    vec![Box::new(widgets::hint("No scores yet - go play a round!"))]
+} else {
+    leaderboard.entries().iter().enumerate()
+        .map(|(rank, entry)| {
+            Box::new(ranking_row(rank, entry, highlight == Some(rank)))
+                as Box&lt;dyn Scene&gt;
+        })
+        .collect()
+};
+
+bsn! {
+    widgets::screen_root()
+    Children [
+        ( widgets::heading("RANKING") ),
+        ( Node { flex_direction: FlexDirection::Column, row_gap: px(6) }
+          Children [ {rows} ] ),   // Vec&lt;Box&lt;dyn Scene&gt;&gt;: SceneList로 스플라이스
+    ]
+}</code></pre>
+<p>타입 퍼즐 한 조각: <code>ranking_row</code>는 <code>impl Scene</code>을 반환하는데, <code>if/else</code> 두 팔의 구체 타입이 다르므로 <code>Vec&lt;impl Scene&gt;</code>으로는 합칠 수 없습니다. <code>Box&lt;dyn Scene&gt;</code>이 동작하는 이유는 <code>bevy_scene</code>이 <code>SceneBox</code>라는 object-safety 우회 트레이트를 제공해 <code>Box&lt;dyn Scene&gt;: Scene</code>을 성립시켜 두었기 때문입니다 — <code>resolve(self)</code>가 소유권을 소비하는 트레이트를 박싱하는 표준 기법이니 자신의 API 설계에도 참고할 만합니다.</p>
+
+<h2>행 내부 — 동적 값의 종류별 문법</h2>
+<pre><code class="rust">fn ranking_row(rank: usize, entry: &amp;ScoreEntry, is_new: bool) -&gt; impl Scene {
+    let rank_text = format!("{:&gt;2}", rank + 1);
+    let name = entry.name.clone();          // 씬은 'static — 소유로 끌어들인다
+    let text_color = if is_new { theme::TEXT_ACCENT } else { theme::TEXT_PRIMARY };
+    let row_background = if is_new { theme::HIGHLIGHT_ROW } else { Color::NONE };
+
+    bsn! {
+        Node { width: px(420), justify_content: JustifyContent::SpaceBetween, /* ... */ }
+        BackgroundColor({row_background})   // {expr}: 런타임 값
+        Children [
+            ( Text({rank_text}) TextColor(theme::TEXT_MUTED) ),  // 경로 상수: 그대로
+            ( Node { flex_grow: 1.0 } Text({name}) TextColor({text_color}) ),
+            ( Text({entry_score_텍스트}) ),
+        ]
+    }
+}</code></pre>
+<ul>
+<li><code>{expr}</code>에는 자동 <code>.into()</code>가 붙습니다 — <code>&amp;str → String</code>, <code>Color → Color</code> 같은 변환이 묵시적으로 일어납니다.</li>
+<li><code>theme::TEXT_MUTED</code> 같은 <strong>상수 경로는 중괄호 없이</strong> 그대로 씁니다 — 파서가 SCREAMING_CASE 마지막 세그먼트를 Const로 분류해 식으로 내보냅니다(6장).</li>
+<li>씬 값은 <code>'static</code>이어야 하므로 빌린 데이터는 <code>clone()</code>으로 소유를 넘깁니다. 씬은 "나중에 적용될 변환"이라 빌림을 들고 있을 수 없습니다.</li>
+</ul>
+
+<h2>스폰 API와 Default 없는 컴포넌트</h2>
+<pre><code class="rust">// 시스템 안에서
+commands.spawn_scene(menu_scene())                  // EntityCommands 반환
+    .insert((Name::new("Menu screen"), DespawnOnExit(AppScreen::Menu)));
+
+// 스케줄 등록부에서 — 씬 함수를 시스템으로 바로
+app.add_systems(Startup, my_scene.spawn());</code></pre>
+<p><code>bsn!</code> 안에 들어가는 컴포넌트는 블랭킷 <code>FromTemplate</code> 요건상 <code>Clone + Default</code>가 필요합니다. <code>DespawnOnExit</code>는 <code>Default</code>가 없으므로(상태 값을 품어야 하니 당연) 씬에 못 들어갑니다 — <code>spawn_scene</code>이 <code>EntityCommands</code>를 반환하는 것이 정확히 이 틈을 메우는 설계입니다. <strong>"씬으로 만들 수 있는 것은 씬으로, 못 만드는 것은 반환된 핸들에 insert"</strong>가 BSN 시대의 스폰 관용구입니다.</p>
+</main>
+<script src="book.js"></script>
+</body>
+</html>

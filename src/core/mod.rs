@@ -1,14 +1,16 @@
 //! Cross-cutting foundation shared by every screen: the state machine, the
-//! camera, design tokens, grid math and the persisted leaderboard resource.
+//! camera, design tokens, world topology and the persisted leaderboard.
 
-pub mod grid;
+pub mod session;
 pub mod states;
 pub mod theme;
+pub mod world;
 
 use crate::persistence::Leaderboard;
 use bevy::prelude::*;
-use grid::GridConfig;
+use session::{PlayerName, SessionMode};
 use states::{AppScreen, GamePhase};
+use world::{GameRng, WorldConfig};
 
 /// Path of the leaderboard save file, relative to the working directory.
 ///
@@ -24,7 +26,10 @@ impl Plugin for CorePlugin {
         app.init_state::<AppScreen>()
             .add_sub_state::<GamePhase>()
             .insert_resource(ClearColor(theme::BACKGROUND))
-            .init_resource::<GridConfig>()
+            .init_resource::<WorldConfig>()
+            .init_resource::<GameRng>()
+            .init_resource::<SessionMode>()
+            .init_resource::<PlayerName>()
             // Disk IO happens exactly once, at startup, outside any system.
             // From here on the ECS only ever talks to the resource.
             .insert_resource(Leaderboard::load_or_default(LEADERBOARD_PATH))
@@ -32,7 +37,8 @@ impl Plugin for CorePlugin {
     }
 }
 
-/// One shared 2D camera renders both the sprite world and the UI.
+/// One shared 2D camera renders both the arena and the UI. The game module
+/// moves and zooms it while playing.
 fn spawn_camera(mut commands: Commands) {
     commands.spawn((Name::new("Main camera"), Camera2d));
 }

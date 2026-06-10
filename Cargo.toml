@@ -9,6 +9,13 @@ bevy = "0.19.0-rc.2"
 # already depends on, so this adds zero new transitive dependencies.
 serde = { version = "1", features = ["derive"] }
 ron = "0.12"
+# LAN multiplayer. The core `renet2` crates are engine-agnostic — crucial
+# while we're on a Bevy release candidate that no `bevy_*` wrapper crate
+# supports yet; we integrate the transport with our own thin plugin instead.
+renet2 = "0.11"
+renet2_netcode = { version = "0.11", features = ["native_transport"] }
+# Compact serde wire format for the network protocol.
+postcard = { version = "1", features = ["use-std"] }
 
 # Bevy query types are long by nature; the Bevy project itself allows this
 # lint, and so does virtually every Bevy codebase.

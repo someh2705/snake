@@ -3,7 +3,6 @@
 
 use crate::core::states::{AppScreen, GamePhase};
 use crate::core::theme;
-use crate::game::events::GameOver;
 use crate::game::resources::Score;
 use crate::persistence::Leaderboard;
 use crate::screens::LastSubmittedRank;
@@ -21,16 +20,6 @@ pub struct NameEntry(pub String);
 /// Marker for the text element that mirrors [`NameEntry`].
 #[derive(Component, Debug, Default, Clone)]
 pub struct NameInputText;
-
-/// Observer for [`GameOver`]. Runs immediately at the next command flush
-/// after `commands.trigger(...)` — no polling, no frame of lag.
-pub fn on_game_over(game_over: On<GameOver>, mut next_phase: ResMut<NextState<GamePhase>>) {
-    info!(
-        "run ended ({:?}) with score {}",
-        game_over.cause, game_over.score
-    );
-    next_phase.set(GamePhase::GameOver);
-}
 
 /// Builds the overlay and arms the name entry. Draining the `KeyboardInput`
 /// buffer here keeps the last gameplay keystrokes (WASD!) from leaking into

@@ -1,0 +1,15 @@
+[2m2026-06-10T08:52:31.532707Z[0m [32m INFO[0m [2mbevy_diagnostic::system_information_diagnostics_plugin::internal[0m[2m:[0m SystemInfo { os: "Windows 11 Home", kernel: "26200", cpu: "12th Gen Intel(R) Core(TM) i7-12700F", core_count: "12", memory: "63.8 GiB" }
+[2m2026-06-10T08:52:32.053026Z[0m [32m INFO[0m [2mbevy_render::renderer[0m[2m:[0m AdapterInfo { name: "NVIDIA GeForce GTX 1660 SUPER", vendor: 4318, device: 8644, device_type: DiscreteGpu, device_pci_bus_id: "0000:01:00.0", driver: "NVIDIA", driver_info: "595.95", backend: Vulkan, subgroup_min_size: 32, subgroup_max_size: 32, transient_saves_memory: false }
+[2m2026-06-10T08:52:32.281137Z[0m [32m INFO[0m [2mbevy_pbr::cluster[0m[2m:[0m GPU clustering is supported on this device.
+[2m2026-06-10T08:52:32.283410Z[0m [32m INFO[0m [2mbevy_render::batching::gpu_preprocessing[0m[2m:[0m GPU preprocessing is fully supported on this device.
+[2m2026-06-10T08:52:32.284001Z[0m [32m INFO[0m [2mbevy_winit::system[0m[2m:[0m Creating new window Worm Arena — Bevy 0.19 BSN (65v0)
+[2m2026-06-10T08:52:32.333442Z[0m [32m INFO[0m [2mbsn::net::server[0m[2m:[0m hosting on UDP port 5111
+[2m2026-06-10T08:52:36.497662Z[0m [32m INFO[0m [2mbsn::net::server[0m[2m:[0m client 1781081556459307800 connected as worm 9
+[2m2026-06-10T08:52:58.765433Z[0m [32m INFO[0m [2mbsn::game::death[0m[2m:[0m worm 9 died with mass 27
+[2m2026-06-10T08:53:05.615964Z[0m [32m INFO[0m [2mbsn::game::death[0m[2m:[0m worm 1 died with mass 25
+[2m2026-06-10T08:53:13.715334Z[0m [32m INFO[0m [2mbsn::game::death[0m[2m:[0m worm 3 died with mass 120
+[2m2026-06-10T08:53:13.717605Z[0m [32m INFO[0m [2mbsn::game::death[0m[2m:[0m worm 6 died with mass 104
+[2m2026-06-10T08:53:20.750379Z[0m [32m INFO[0m [2mbsn::game::death[0m[2m:[0m worm 2 died with mass 85
+[2m2026-06-10T08:53:20.752801Z[0m [32m INFO[0m [2mbsn::game::death[0m[2m:[0m worm 5 died with mass 101
+[2m2026-06-10T08:53:40.234939Z[0m [32m INFO[0m [2mbsn::game::death[0m[2m:[0m worm 11 died with mass 173
+[2m2026-06-10T08:53:40.237225Z[0m [32m INFO[0m [2mbsn::game::death[0m[2m:[0m worm 8 died with mass 144

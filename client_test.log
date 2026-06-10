@@ -1,0 +1,14 @@
+[2m2026-06-10T08:52:35.936001Z[0m [32m INFO[0m [2mbevy_diagnostic::system_information_diagnostics_plugin::internal[0m[2m:[0m SystemInfo { os: "Windows 11 Home", kernel: "26200", cpu: "12th Gen Intel(R) Core(TM) i7-12700F", core_count: "12", memory: "63.8 GiB" }
+[2m2026-06-10T08:52:36.244956Z[0m [32m INFO[0m [2mbevy_render::renderer[0m[2m:[0m AdapterInfo { name: "NVIDIA GeForce GTX 1660 SUPER", vendor: 4318, device: 8644, device_type: DiscreteGpu, device_pci_bus_id: "0000:01:00.0", driver: "NVIDIA", driver_info: "595.95", backend: Vulkan, subgroup_min_size: 32, subgroup_max_size: 32, transient_saves_memory: false }
+[2m2026-06-10T08:52:36.404437Z[0m [32m INFO[0m [2mbevy_pbr::cluster[0m[2m:[0m GPU clustering is supported on this device.
+[2m2026-06-10T08:52:36.406668Z[0m [32m INFO[0m [2mbevy_render::batching::gpu_preprocessing[0m[2m:[0m GPU preprocessing is fully supported on this device.
+[2m2026-06-10T08:52:36.407357Z[0m [32m INFO[0m [2mbevy_winit::system[0m[2m:[0m Creating new window Worm Arena — Bevy 0.19 BSN (65v0)
+[2m2026-06-10T08:52:36.459384Z[0m [32m INFO[0m [2mbsn::net::client[0m[2m:[0m connecting to 127.0.0.1:5111 ...
+[2m2026-06-10T08:52:36.743456Z[0m [32m INFO[0m [2mbsn::net::client[0m[2m:[0m welcome: we are worm 9
+[2m2026-06-10T08:52:58.781756Z[0m [32m INFO[0m [2mbsn::game::death[0m[2m:[0m worm 9 died with mass 27
+[2m2026-06-10T08:53:05.633913Z[0m [32m INFO[0m [2mbsn::game::death[0m[2m:[0m worm 1 died with mass 25
+[2m2026-06-10T08:53:13.732256Z[0m [32m INFO[0m [2mbsn::game::death[0m[2m:[0m worm 3 died with mass 120
+[2m2026-06-10T08:53:13.732520Z[0m [32m INFO[0m [2mbsn::game::death[0m[2m:[0m worm 6 died with mass 104
+[2m2026-06-10T08:53:20.753500Z[0m [32m INFO[0m [2mbsn::game::death[0m[2m:[0m worm 2 died with mass 85
+[2m2026-06-10T08:53:20.753691Z[0m [32m INFO[0m [2mbsn::game::death[0m[2m:[0m worm 5 died with mass 101
+[2m2026-06-10T08:53:40.251957Z[0m [32m INFO[0m [2mbsn::game::death[0m[2m:[0m worm 8 died with mass 144
